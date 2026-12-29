@@ -1,78 +1,119 @@
 import { Hono } from "hono";
 import { apiRequestJson } from "../helpers/apiRequestRawHtml";
+import getTitle from "../helpers/getTitle";
 
 const search = new Hono();
 
+const normalizeTitle = (value = "") =>
+  String(value)
+    .normalize("NFKD")
+    .replace(/[’']/g, "")
+    .replace(/&/g, " and ")
+    .replace(/[^a-zA-Z0-9]+/g, " ")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ");
+
 search.get("/", async (c) => {
-  try {
-    let query = c.req.query("query");
-    if (!query) throw new Error("Query param is required");
-
-    let data = await apiRequestJson(
-      `https://v3.sg.media-imdb.com/suggestion/x/${query}.json?includeVideos=0`
+  const rawQuery = (c.req.query("query") || "").trim();
+  const requestedYear = c.req.query("year");
+  const requestedType = c.req.query("type");
+  
+  if (!rawQuery) {
+    return c.json(
+      { found: false, query: null, message: "Query parameter is required", result: null },
+      400
     );
+  }
 
-    let response = {
-      query: query,
-    };
+  // Accept either /search?query=King&year=2026 or /search?query=King-2026.
+  const yearMatch = rawQuery.match(/[\s._-]+((?:18|19|20|21)\d{2})$/);
+  const queryTitle = yearMatch ? rawQuery.slice(0, yearMatch.index).trim() : rawQuery;
+  const year = requestedYear || (yearMatch ? yearMatch[1] : null);
+  const normalizedQuery = normalizeTitle(queryTitle);
+  const allowedTypes = ["movie", "tvSeries", "tvMovie"];
 
-    let titles = [];
+  if (!normalizedQuery) {
+    return c.json(
+      { found: false, query: rawQuery, message: "A valid title is required", result: null },
+      400
+    );
+  }
 
-    data.d.forEach((node) => {
-      try {
-        if (!node.qid) return;
-        if (!["movie", "tvSeries", "tvMovie"].includes(node.qid)) return;
+  if (year && !/^\d{4}$/.test(year)) {
+    return c.json(
+      { found: false, query: rawQuery, message: "Year must be a four-digit year", result: null },
+      400
+    );
+  }
 
-        let imageObj = {
-          image: null,
-          image_large: null,
-        };
+  if (requestedType && !allowedTypes.includes(requestedType)) {
+    return c.json(
+      { found: false, query: rawQuery, message: "Type must be movie, tvSeries, or tvMovie", result: null },
+      400
+    );
+  }
 
-        if (node.i) {
-          imageObj.image_large = node.i.imageUrl;
+  try {
+    const suggestionUrl =
+      `https://v3.sg.media-imdb.com/suggestion/x/${encodeURIComponent(queryTitle)}.json?includeVideos=0`;
+    const data = await apiRequestJson(suggestionUrl);
+    const candidates = (data?.d || [])
+      .filter((node) => node?.id && allowedTypes.includes(node.qid))
+      .map((node) => ({
+        id: node.id,
+        title: node.l || "",
+        year: node.y ?? null,
+        type: node.qid,
+        normalizedTitle: normalizeTitle(node.l || ""),
+      }))
+      .filter((node) => node.normalizedTitle === normalizedQuery)
+      .filter((node) => !year || String(node.year) === String(year))
+      .filter((node) => !requestedType || node.type === requestedType);
 
-          try {
-            let width = Math.floor((396 * node.i.width) / node.i.height);
+    if (!candidates.length) {
+      return c.json(
+        {
+          found: false,
+          query: rawQuery,
+          message: "No exact IMDb title match found",
+          result: null,
+        },
+        404
+      );
+    }
 
-            imageObj.image = node.i.imageUrl.replace(
-              /[.]_.*_[.]/,
-              `._V1_UY396_CR6,0,${width},396_AL_.`
-            );
-          } catch (_) {
-            imageObj.image = imageObj.image_large;
-          }
-        }
-
-        titles.push({
-          id: node.id,
-          title: node.l,
-          year: node.y,
-          type: node.qid,
-          ...imageObj,
-          api_path: `/title/${node.id}`,
-          imdb: `https://www.imdb.com/title/${node.id}`,
-        });
-      } catch (_) {
-        console.log(_);
-      }
-    });
-
-    response.message = `Found ${titles.length} titles`;
-    response.results = titles;
-
-    return c.json(response);
-  } catch (error) {
-    c.status(500);
-    let errorMessage = error.message;
-    if (error.message.includes("Too many"))
-      errorMessage =
-        "Too many requests error from IMDB, please try again later";
+    // If IMDb returns duplicate exact matches, prefer the candidate with the
+    // requested year/type; otherwise retain IMDb's own ordering.
+    const selected = candidates[0];
+    const details = await getTitle(selected.id);
 
     return c.json({
-      query: null,
-      results: [],
-      message: errorMessage,
+      found: true,
+      query: rawQuery,
+      matched: {
+        id: selected.id,
+        title: selected.title,
+        year: selected.year,
+        type: selected.type,
+        imdb: `https://www.imdb.com/title/${selected.id}/`,
+      },
+      result: details,
     });
+  } catch (error) {
+    const message = error?.message || "IMDb request failed";
+    const tooMany = message.toLowerCase().includes("too many");
+    return c.json(
+      {
+        found: false,
+        query: rawQuery,
+        message: tooMany
+          ? "IMDb rate limit reached. Please try again later."
+          : "Unable to retrieve IMDb title details. Please try again later.",
+        result: null,
+      },
+      502
+    );
   }
 });
 
