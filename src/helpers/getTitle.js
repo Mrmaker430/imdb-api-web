@@ -3,108 +3,121 @@ import DomParser from "dom-parser";
 import seriesFetcher from "./seriesFetcher";
 
 export default async function getTitle(id) {
+  if (!/^tt\d+$/.test(id)) throw new Error("Invalid IMDb title ID");
+
   const parser = new DomParser();
-  const html = await apiRequestRawHtml(`https://www.imdb.com/title/${id}`);
+  const html = await apiRequestRawHtml(`https://www.imdb.com/title/${id}/`);
   const dom = parser.parseFromString(html);
   const nextData = dom.getElementsByAttribute("id", "__NEXT_DATA__");
+
+  if (!nextData?.[0]?.textContent) {
+    throw new Error("IMDb title data was not available");
+  }
+
   const json = JSON.parse(nextData[0].textContent);
+  const props = json?.props?.pageProps;
+  const above = props?.aboveTheFoldData || {};
+  const main = props?.mainColumnData || {};
 
-  const props = json.props.pageProps;
+  if (!above?.titleText?.text) {
+    throw new Error("IMDb returned incomplete title details");
+  }
 
-  const getCredits = (lookFor, v) => {
-    const result = props.aboveTheFoldData.principalCredits.find(
-      (e) => e?.category?.id === lookFor
+  const getCredits = (categoryId, withIds = false) => {
+    const category = above.principalCredits?.find(
+      (entry) => entry?.category?.id === categoryId
     );
 
-    return result
-      ? result.credits.map((e) => {
-          if (v === "2")
-            return {
-              id: e.name.id,
-              name: e.name.nameText.text,
-            };
-
-          return e.name.nameText.text;
-        })
-      : [];
+    return (category?.credits || []).map((credit) => {
+      if (withIds) {
+        return {
+          id: credit?.name?.id || null,
+          name: credit?.name?.nameText?.text || "",
+        };
+      }
+      return credit?.name?.nameText?.text || "";
+    }).filter((value) => (typeof value === "string" ? value : value.name));
   };
 
-  return {
-    id: id,
+  const release = above.releaseDate || {};
+  const releaseDate =
+    release.year && release.month && release.day
+      ? new Date(Date.UTC(release.year, release.month - 1, release.day)).toISOString()
+      : null;
+
+  const genres = (above.genres?.genres || []).map((genre) => ({
+    id: genre.id,
+    name: genre.text || genre.id,
+  }));
+
+  const result = {
+    id,
     review_api_path: `/reviews/${id}`,
-    imdb: `https://www.imdb.com/title/${id}`,
-    contentType: props.aboveTheFoldData.titleType.id,
-    contentRating: props.aboveTheFoldData?.certificate?.rating ?? "N/A",
-    isSeries: props.aboveTheFoldData.titleType.isSeries,
-    productionStatus:
-      props.aboveTheFoldData.productionStatus.currentProductionStage.id,
-    isReleased:
-      props.aboveTheFoldData.productionStatus.currentProductionStage.id ===
-      "released",
-    title: props.aboveTheFoldData.titleText.text,
-    image: props.aboveTheFoldData.primaryImage.url,
-    images: props.mainColumnData.titleMainImages.edges
-      .filter((e) => e.__typename === "ImageEdge")
-      .map((e) => e.node.url),
-    plot: props.aboveTheFoldData.plot.plotText.plainText,
-    runtime:
-      props.aboveTheFoldData.runtime?.displayableProperty?.value?.plainText ??
-      "",
-    runtimeSeconds: props.aboveTheFoldData.runtime?.seconds ?? 0,
+    imdb: `https://www.imdb.com/title/${id}/`,
+    contentType: above.titleType?.text || above.titleType?.id || null,
+    contentRating: above.certificate?.rating || "N/A",
+    isSeries: Boolean(above.titleType?.isSeries),
+    productionStatus: above.productionStatus?.currentProductionStage?.id || null,
+    isReleased: above.productionStatus?.currentProductionStage?.id === "released",
+    title: above.titleText?.text || null,
+    originalTitle: above.originalTitleText?.text || above.titleText?.text || null,
+    image: above.primaryImage?.url || null,
+    images: (main.titleMainImages?.edges || [])
+      .filter((edge) => edge?.__typename === "ImageEdge" && edge?.node?.url)
+      .map((edge) => edge.node.url),
+    plot: above.plot?.plotText?.plainText || "",
+    runtime: above.runtime?.displayableProperty?.value?.plainText || "",
+    runtimeSeconds: above.runtime?.seconds || 0,
     rating: {
-      count: props.aboveTheFoldData.ratingsSummary?.voteCount ?? 0,
-      star: props.aboveTheFoldData.ratingsSummary?.aggregateRating ?? 0,
+      count: above.ratingsSummary?.voteCount || 0,
+      star: above.ratingsSummary?.aggregateRating || 0,
     },
     award: {
-      wins: props.mainColumnData.wins?.total ?? 0,
-      nominations: props.mainColumnData.nominations?.total ?? 0,
+      wins: main.wins?.total || 0,
+      nominations: main.nominations?.total || 0,
     },
-    genre: props.aboveTheFoldData.genres.genres.map((e) => e.id),
+    genre: genres.map((genre) => genre.id),
+    genres,
     releaseDetailed: {
-      date: new Date(
-        props.aboveTheFoldData.releaseDate.year,
-        props.aboveTheFoldData.releaseDate.month - 1,
-        props.aboveTheFoldData.releaseDate.day
-      ).toISOString(),
-      day: props.aboveTheFoldData.releaseDate.day,
-      month: props.aboveTheFoldData.releaseDate.month,
-      year: props.aboveTheFoldData.releaseDate.year,
+      date: releaseDate,
+      day: release.day ?? null,
+      month: release.month ?? null,
+      year: release.year ?? null,
       releaseLocation: {
-        country: props.mainColumnData.releaseDate?.country?.text,
-        cca2: props.mainColumnData.releaseDate?.country?.id,
+        country: main.releaseDate?.country?.text || null,
+        cca2: main.releaseDate?.country?.id || null,
       },
-      originLocations: props.mainColumnData.countriesOfOrigin.countries.map(
-        (e) => ({
-          country: e.text,
-          cca2: e.id,
-        })
-      ),
+      originLocations: (main.countriesOfOrigin?.countries || []).map((country) => ({
+        country: country.text,
+        cca2: country.id,
+      })),
     },
-    year: props.aboveTheFoldData.releaseDate.year,
-    spokenLanguages: props.mainColumnData.spokenLanguages.spokenLanguages.map(
-      (e) => ({
-        language: e.text,
-        id: e.id,
-      })
-    ),
-    filmingLocations: props.mainColumnData.filmingLocations.edges.map(
-      (e) => e.node.text
-    ),
-    actors: getCredits("cast"),
-    actors_v2: getCredits("cast", "2"),
-    creators: getCredits("creator"),
-    creators_v2: getCredits("creator", "2"),
-    directors: getCredits("director"),
-    directors_v2: getCredits("director", "2"),
-    writers: getCredits("writer"),
-    writers_v2: getCredits("writer", "2"),
-    top_credits: props.aboveTheFoldData.principalCredits.map((e) => ({
-      id: e.category.id,
-      name: e.category.text,
-      credits: e.credits.map((e) => e.name.nameText.text),
+    year: release.year ?? above.releaseYear?.year ?? null,
+    spokenLanguages: (main.spokenLanguages?.spokenLanguages || []).map((language) => ({
+      language: language.text,
+      id: language.id,
     })),
-    ...(props.aboveTheFoldData.titleType.isSeries
-      ? await seriesFetcher(id)
-      : {}),
+    filmingLocations: (main.filmingLocations?.edges || [])
+      .map((edge) => edge?.node?.text)
+      .filter(Boolean),
+    actors: getCredits("cast"),
+    actors_v2: getCredits("cast", true),
+    creators: getCredits("creator"),
+    creators_v2: getCredits("creator", true),
+    directors: getCredits("director"),
+    directors_v2: getCredits("director", true),
+    writers: getCredits("writer"),
+    writers_v2: getCredits("writer", true),
+    top_credits: (above.principalCredits || []).map((entry) => ({
+      id: entry?.category?.id || null,
+      name: entry?.category?.text || "",
+      credits: (entry?.credits || []).map((credit) => credit?.name?.nameText?.text).filter(Boolean),
+    })),
   };
+
+  if (above.titleType?.isSeries) {
+    Object.assign(result, await seriesFetcher(id));
+  }
+
+  return result;
 }
