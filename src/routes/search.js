@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { apiRequestJson } from "../helpers/apiRequestRawHtml";
 import getTitle from "../helpers/getTitle";
+import searchTmdbExact from "../helpers/searchTmdbExact";
 
 const search = new Hono();
 
@@ -8,17 +9,25 @@ const normalizeTitle = (value = "") =>
   String(value)
     .normalize("NFKD")
     .replace(/[’']/g, "")
-    .replace(/&/g, " and ")
+    .replace(/[&]/g, " and ")
     .replace(/[^a-zA-Z0-9]+/g, " ")
     .trim()
     .toLowerCase()
     .replace(/\s+/g, " ");
 
+const isRateLimited = (error) => {
+  const message = String(error?.message || "").toLowerCase();
+  return error?.status === 429 ||
+    message.includes("too many") ||
+    message.includes("rate limit") ||
+    message.includes("429");
+};
+
 search.get("/", async (c) => {
   const rawQuery = (c.req.query("query") || "").trim();
   const requestedYear = c.req.query("year");
   const requestedType = c.req.query("type");
-  
+
   if (!rawQuery) {
     return c.json(
       { found: false, query: null, message: "Query parameter is required", result: null },
@@ -54,6 +63,9 @@ search.get("/", async (c) => {
     );
   }
 
+  let imdbError = null;
+
+  // Primary source: IMDb. Preserve its richer title payload whenever available.
   try {
     const suggestionUrl =
       `https://v3.sg.media-imdb.com/suggestion/x/${encodeURIComponent(queryTitle)}.json?includeVideos=0`;
@@ -71,48 +83,77 @@ search.get("/", async (c) => {
       .filter((node) => !year || String(node.year) === String(year))
       .filter((node) => !requestedType || node.type === requestedType);
 
-    if (!candidates.length) {
-      return c.json(
-        {
-          found: false,
-          query: rawQuery,
-          message: "No exact IMDb title match found",
-          result: null,
+    if (candidates.length) {
+      const selected = candidates[0];
+      const details = await getTitle(selected.id);
+      details.source = "imdb";
+
+      return c.json({
+        found: true,
+        query: rawQuery,
+        matched: {
+          id: selected.id,
+          title: selected.title,
+          year: selected.year,
+          type: selected.type,
+          imdb: `https://www.imdb.com/title/${selected.id}/`,
+          source: "imdb",
         },
-        404
-      );
+        result: details,
+      });
     }
 
-    // If IMDb returns duplicate exact matches, prefer the candidate with the
-    // requested year/type; otherwise retain IMDb's own ordering.
-    const selected = candidates[0];
-    const details = await getTitle(selected.id);
-
-    return c.json({
-      found: true,
-      query: rawQuery,
-      matched: {
-        id: selected.id,
-        title: selected.title,
-        year: selected.year,
-        type: selected.type,
-        imdb: `https://www.imdb.com/title/${selected.id}/`,
-      },
-      result: details,
-    });
+    imdbError = new Error("IMDb returned no exact title match");
   } catch (error) {
-    const message = error?.message || "IMDb request failed";
-    const tooMany = message.toLowerCase().includes("too many");
+    imdbError = error;
+  }
+
+  // Fallback: TMDB is used only when IMDb errors, is rate-limited, or has no exact match.
+  try {
+    const fallback = await searchTmdbExact({
+      query: queryTitle,
+      year,
+      requestedType,
+      apiKey: c.env?.TMDB_API_KEY,
+    });
+
+    if (fallback) {
+      return c.json({
+        found: true,
+        query: rawQuery,
+        matched: { ...fallback.matched, source: "tmdb_fallback" },
+        result: fallback.result,
+        fallback: {
+          used: true,
+          reason: isRateLimited(imdbError) ? "imdb_rate_limited" : "imdb_unavailable_or_no_exact_match",
+        },
+      });
+    }
+
     return c.json(
       {
         found: false,
         query: rawQuery,
-        message: tooMany
-          ? "IMDb rate limit reached. Please try again later."
-          : "Unable to retrieve IMDb title details. Please try again later.",
+        error: "not_found",
+        message: "No exact title match found in IMDb or TMDB.",
         result: null,
       },
-      502
+      404
+    );
+  } catch (fallbackError) {
+    const notConfigured = fallbackError?.code === "TMDB_NOT_CONFIGURED";
+    return c.json(
+      {
+        found: false,
+        query: rawQuery,
+        error: isRateLimited(imdbError) ? "rate_limited" : "sources_unavailable",
+        message: notConfigured
+          ? "IMDb is temporarily unavailable or rate-limited. Configure the TMDB_API_KEY Worker secret to enable automatic fallback."
+          : "IMDb and TMDB could not complete the search. Please try again later.",
+        result: null,
+        fallback: { used: false, reason: notConfigured ? "tmdb_api_key_missing" : "tmdb_request_failed" },
+      },
+      notConfigured ? 503 : 502
     );
   }
 });
