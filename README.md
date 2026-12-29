@@ -64,3 +64,26 @@ After deployed, map the worker to a Domain Name to configure cache. Only Workers
 - Made by [Tuhin Kanti Pal and LastPerson07 ]( https://github.com/Lastperson07)
 
 ### Have a good day 🤘
+
+
+## Exact title search and TMDB fallback
+
+The customized `/search` endpoint returns one exact title match, with optional year and type filters:
+
+- `/search?query=King-2026`
+- `/search?query=King&year=2026`
+- `/search?query=Dark&type=tvSeries`
+
+IMDb is queried first. If IMDb is unavailable, rate-limited, or has no exact match, the Worker can use TMDB as a fallback. The fallback still requires an exact normalized title match and checks the requested year. The response identifies the data source with `matched.source` and `result.source`. TMDB data is not represented as IMDb-sourced data.
+
+### Enable the fallback
+
+1. Create a TMDB API key from your TMDB account's developer settings.
+2. In Cloudflare, open **Workers & Pages** and select `imdb-api-web`.
+3. Open **Settings → Variables and Secrets**.
+4. Add a secret named `TMDB_API_KEY` and paste your TMDB API key as its value.
+5. Save the secret and redeploy the Worker if Cloudflare does not automatically create a new deployment.
+
+Keep the key as a Worker secret; do not put it in source code, a URL shared publicly, or GitHub.
+
+If the secret is missing, the API returns `error: "rate_limited"` when IMDb was rate-limited and explains that the TMDB secret must be configured. A TMDB fallback response includes the same single-result `matched` and `result` objects, plus `fallback.used: true`.
