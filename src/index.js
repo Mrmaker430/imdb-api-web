@@ -18,4 +18,8 @@ app.route("/reviews", reviews);
 app.route("/user", userRoutes);
 app.route("/", index);
 
-app.fire();
+// Use the module Worker handler so Cloudflare passes runtime bindings
+// (including secrets) into Hono's c.env.
+export default {
+  fetch: (request, env) => app.fetch(request, env),
+};
